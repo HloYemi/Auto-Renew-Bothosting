@@ -1,12 +1,11 @@
 #!/bin/bash
-# setup_proxy.sh - 代理节点解析与 sing-box 启动（固定版本）
+# setup_proxy.sh - 代理节点解析与 sing-box 启动（固定版本 + ss / hysteria2 增强）
 export LC_ALL=C
 set -e
 
 # ===== 固定 sing-box 版本（改这里即可升级）=====
 SB_VERSION="1.14.10"
 
-# 默认测试节点（可通过环境变量覆盖）
 export NODE_LINK=${NODE_LINK:-''}
 
 if [ -z "$NODE_LINK" ]; then
@@ -40,7 +39,6 @@ if ! $COMMAND "sing-box-${download_version}-linux-${ARCH}.tar.gz" "https://githu
     exit 1
 fi
 
-# 解压并授权
 tar -xzf "sing-box-${download_version}-linux-${ARCH}.tar.gz"
 mv "sing-box-${download_version}-linux-${ARCH}/sing-box" ./
 rm -f "sing-box-${download_version}-linux-${ARCH}.tar.gz"
@@ -80,8 +78,9 @@ outbound_password2=""
 outbound_version="5"
 outbound_insecure="false"
 outbound_alpn=""
+outbound_method=""
+outbound_server_ports=""
 
-# 辅助函数：URL 解码
 url_decode() {
   local encoded="$1"
   printf '%b' "$(echo "$encoded" | sed 's/%/\\x/g')"
@@ -229,15 +228,59 @@ case "$proto" in
 
     if [ -n "$query" ]; then
       obfs=$(echo "$query" | grep -o 'obfs=[^&]*' | cut -d= -f2)
-      [ -n "$obfs" ] && outbound_obfs_password="$obfs"
+      [ -n "$obfs" ] && outbound_obfs_password=$(url_decode "$obfs")
       sni=$(echo "$query" | grep -o 'sni=[^&]*' | cut -d= -f2)
-      [ -n "$sni" ] && outbound_sni="$sni"
+      [ -n "$sni" ] && outbound_sni=$(url_decode "$sni")
       fp=$(echo "$query" | grep -o 'fp=[^&]*' | cut -d= -f2)
       [ -n "$fp" ] && outbound_fingerprint="$fp"
       ins=$(echo "$query" | grep -o 'insecure=[^&]*' | cut -d= -f2)
       [ "$ins" = "1" ] || [ "$ins" = "true" ] && outbound_insecure="true"
       alins=$(echo "$query" | grep -o 'allowInsecure=[^&]*' | cut -d= -f2)
       [ "$alins" = "1" ] || [ "$alins" = "true" ] && outbound_insecure="true"
+
+      # 新增: alpn (支持逗号分隔多值)
+      alpn_raw=$(echo "$query" | grep -o 'alpn=[^&]*' | cut -d= -f2)
+      if [ -n "$alpn_raw" ]; then
+        alpn_decoded=$(url_decode "$alpn_raw")
+        alpn_arr=""
+        IFS=',' read -ra ALPN_LIST <<< "$alpn_decoded"
+        for a in "${ALPN_LIST[@]}"; do
+          a=$(echo "$a" | tr -d ' ')
+          [ -n "$a" ] || continue
+          [ -n "$alpn_arr" ] && alpn_arr="${alpn_arr},"
+          alpn_arr="${alpn_arr}\"${a}\""
+        done
+        [ -n "$alpn_arr" ] && outbound_alpn="[${alpn_arr}]"
+      fi
+
+      # 新增: mport (端口跳跃) → sing-box server_ports
+      mport_raw=$(echo "$query" | grep -o 'mport=[^&]*' | cut -d= -f2)
+      if [ -n "$mport_raw" ]; then
+        mport_decoded=$(url_decode "$mport_raw")
+        ports_arr=""
+        IFS=',' read -ra MPORT_LIST <<< "$mport_decoded"
+        for p in "${MPORT_LIST[@]}"; do
+          p=$(echo "$p" | tr -d ' ')
+          [ -n "$p" ] || continue
+          if [[ "$p" == *-* ]]; then
+            p_range="${p%-*}:${p#*-}"
+          else
+            p_range="${p}:${p}"
+          fi
+          [ -n "$ports_arr" ] && ports_arr="${ports_arr},"
+          ports_arr="${ports_arr}\"${p_range}\""
+        done
+        [ -n "$ports_arr" ] && outbound_server_ports="[${ports_arr}]"
+        echo "[INFO] 🎯 端口跳跃: server_ports=$outbound_server_ports"
+      fi
+
+      # 新增: pcs (整张证书 SHA-256, sing-box 不支持) → 强制 insecure
+      pcs_raw=$(echo "$query" | grep -o 'pcs=[^&]*' | cut -d= -f2)
+      if [ -n "$pcs_raw" ]; then
+        echo "[WARN] ⚠️ 检测到 pcs 证书指纹 (整张证书 SHA-256), sing-box 不支持该字段"
+        echo "[WARN] ⚠️ 自动设置 insecure=true 跳过证书校验"
+        outbound_insecure="true"
+      fi
     fi
     [ -z "$outbound_sni" ] && outbound_sni="$outbound_server"
     ;;
@@ -332,6 +375,37 @@ case "$proto" in
     outbound_type="socks"
     ;;
 
+  # ===== 新增: Shadowsocks (SIP022 / 兼容旧格式) =====
+  ss)
+    if [[ "$content" == *"@"* ]]; then
+      b64_part="${content%%@*}"
+      server_port="${content#*@}"
+    else
+      echo "[ERROR] ⚠️ 不支持的 ss 链接格式 (缺少 userinfo)"
+      exit 1
+    fi
+
+    # SIP022 链接里的 base64 可能含 %2B/%2F/%3D 等 URL 编码, 先解码
+    b64_decoded_input=$(url_decode "$b64_part")
+    decoded=$(echo "$b64_decoded_input" | base64 -d 2>/dev/null || true)
+    if [ -z "$decoded" ] || [[ "$decoded" != *:* ]]; then
+      # 退化: 未编码的明文 method:password
+      decoded="$b64_decoded_input"
+    fi
+
+    outbound_method="${decoded%%:*}"
+    outbound_password="${decoded#*:}"
+    outbound_server="${server_port%:*}"
+    outbound_port="${server_port#*:}"
+    outbound_type="shadowsocks"
+
+    if [ -z "$outbound_method" ] || [ -z "$outbound_password" ]; then
+      echo "[ERROR] ⚠️ 解析 ss 的 method/password 失败"
+      exit 1
+    fi
+    echo "[INFO] 🔐 SS method: $outbound_method"
+    ;;
+
   *)
     echo "[ERROR] ⚠️ 不支持的协议: $proto"
     exit 1
@@ -343,8 +417,15 @@ if [ -z "$outbound_server" ] || [ -z "$outbound_port" ]; then
   exit 1
 fi
 
-# 构建 outbound 对象
-jq_outbound="{\"type\":\"$outbound_type\",\"tag\":\"proxy\",\"server\":\"$outbound_server\",\"server_port\":$outbound_port"
+# 构造 outbound 基础部分
+base_json="{\"type\":\"$outbound_type\",\"tag\":\"proxy\",\"server\":\"$outbound_server\""
+
+# Hysteria2 有 server_ports 时替换 server_port (sing-box 中二者互斥)
+if [ "$outbound_type" = "hysteria2" ] && [ -n "$outbound_server_ports" ]; then
+  jq_outbound="${base_json},\"server_ports\":${outbound_server_ports}"
+else
+  jq_outbound="${base_json},\"server_port\":${outbound_port}"
+fi
 
 case "$outbound_type" in
   vless)
@@ -360,6 +441,7 @@ case "$outbound_type" in
     tls_json="$tls_json}"
     jq_outbound="$jq_outbound,\"tls\":$tls_json"
     ;;
+
   vmess)
     jq_outbound="$jq_outbound,\"uuid\":\"$outbound_uuid\",\"security\":\"auto\""
     jq_outbound="$jq_outbound,\"transport\":{\"type\":\"$outbound_transport_type\",\"path\":\"$outbound_path\",\"headers\":{\"Host\":\"$outbound_host\"}}"
@@ -367,17 +449,25 @@ case "$outbound_type" in
     [ "$outbound_security" = "tls" ] && tls_enabled="true"
     jq_outbound="$jq_outbound,\"tls\":{\"enabled\":$tls_enabled,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"utls\":{\"enabled\":true,\"fingerprint\":\"$outbound_fingerprint\"}}"
     ;;
+
   trojan)
     jq_outbound="$jq_outbound,\"password\":\"$outbound_password\""
     jq_outbound="$jq_outbound,\"transport\":{\"type\":\"$outbound_transport_type\",\"path\":\"$outbound_path\",\"headers\":{\"Host\":\"$outbound_host\"}}"
     jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"utls\":{\"enabled\":true,\"fingerprint\":\"$outbound_fingerprint\"}}"
     ;;
+
   hysteria2)
     jq_outbound="$jq_outbound,\"up_mbps\":$outbound_up_mbps,\"down_mbps\":$outbound_down_mbps"
     [ -n "$outbound_obfs_password" ] && jq_outbound="$jq_outbound,\"obfs\":{\"type\":\"salamander\",\"password\":\"$outbound_obfs_password\"}"
     [ -n "$outbound_auth" ] && jq_outbound="$jq_outbound,\"password\":\"$outbound_auth\""
-    jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure}"
+    # TLS: 若解析到 alpn 则附带
+    if [ -n "$outbound_alpn" ]; then
+      jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"alpn\":$outbound_alpn}"
+    else
+      jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure}"
+    fi
     ;;
+
   tuic)
     jq_outbound="$jq_outbound,\"uuid\":\"$outbound_uuid\""
     [ -n "$outbound_password2" ] && jq_outbound="$jq_outbound,\"password\":\"$outbound_password2\""
@@ -389,10 +479,17 @@ case "$outbound_type" in
     tls_json="$tls_json}"
     jq_outbound="$jq_outbound,\"tls\":$tls_json"
     ;;
+
   anytls)
     jq_outbound="$jq_outbound,\"password\":\"$outbound_password\""
     jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"utls\":{\"enabled\":true,\"fingerprint\":\"$outbound_fingerprint\"}}"
     ;;
+
+  # ===== 新增: Shadowsocks outbound =====
+  shadowsocks)
+    jq_outbound="$jq_outbound,\"method\":\"$outbound_method\",\"password\":\"$outbound_password\""
+    ;;
+
   socks)
     [ -n "$outbound_username" ] && jq_outbound="$jq_outbound,\"username\":\"$outbound_username\""
     [ -n "$outbound_password2" ] && jq_outbound="$jq_outbound,\"password\":\"$outbound_password2\""
@@ -414,6 +511,7 @@ EOF
 
 if ! jq empty sing-box-config.json 2>/dev/null; then
   echo "[ERROR] ⚠️ 生成的 sing-box 配置无效"
+  cat sing-box-config.json
   exit 1
 fi
 
