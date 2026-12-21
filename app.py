@@ -103,8 +103,7 @@ def diag_turnstile_dom(sb, errors=None):
             print("   [diag][exec-error] " + str(err)[:200])
 
 
-#  页面注入脚本
-# Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
+# 页面注入脚本
 TURNSTILE_TOKEN_JS = """
 try { if (window.turnstile && window.turnstile.getResponse) {
         var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
@@ -147,6 +146,7 @@ function boxFromTokenInput() {
 }
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
+try { hit.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
 var hr = hit.getBoundingClientRect();
 return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
 """
@@ -262,8 +262,55 @@ def _click_turnstile(sb, locate_timeout=12) -> bool:
 
 
 def click_turnstile(sb) -> bool:
-    # 1. 优先用 SeleniumBase UC 原生 GUI 点击
-    for method_name in ("uc_gui_click_captcha", "uc_gui_handle_captcha"):
+    # 0. 先确保窗口最大化/尺寸正确
+    try:
+        sb.set_window_size(1920, 1080)
+    except Exception:
+        pass
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "maximize"):
+            sb.cdp.maximize()
+            sb.sleep(0.5)
+    except Exception:
+        pass
+
+    # 1. 优先 CDP 元素/坐标点击（绕过 closed shadow root，不切 iframe）
+    try:
+        if hasattr(sb, "cdp"):
+            for sel in (
+                'iframe[src*="challenges.cloudflare.com"]',
+                '.cf-turnstile',
+                'div[class*="turnstile"]',
+                '#turnstile-widget div',
+            ):
+                try:
+                    if sb.is_element_present(sel):
+                        if hasattr(sb.cdp, "gui_click_element"):
+                            print(f"🖱️ CDP gui_click_element: {sel}")
+                            sb.cdp.gui_click_element(sel)
+                            sb.sleep(4)
+                            if turnstile_token(sb):
+                                return True
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"⚠️ CDP 元素点击异常: {e}")
+
+    # 2. 用 JS 找坐标后 CDP 坐标点击
+    coords = js(sb, TS_COORDS_JS)
+    if coords and hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
+        try:
+            cx, cy = int(coords["cx"]), int(coords["cy"])
+            print(f"🖱️ CDP 坐标点击 Turnstile ({cx},{cy})")
+            sb.cdp.gui_click_x_y(cx, cy)
+            sb.sleep(4)
+            if turnstile_token(sb):
+                return True
+        except Exception as e:
+            print(f"⚠️ CDP 坐标点击失败: {e}")
+
+    # 3. SeleniumBase UC 专用方法
+    for method_name in ("uc_gui_click_cf", "uc_gui_click_captcha", "uc_gui_handle_captcha"):
         if hasattr(sb, method_name):
             try:
                 print(f"🖱️ 调用 SeleniumBase {method_name} ...")
@@ -274,46 +321,10 @@ def click_turnstile(sb) -> bool:
             except Exception as e:
                 print(f"⚠️ {method_name} 失败: {e}")
 
-    # 2. 尝试切进 Turnstile iframe 点 checkbox
-    try:
-        sb.switch_to_frame('iframe[src*="challenges.cloudflare.com"]')
-        clicked = False
-        for sel in ('input[type="checkbox"]', '#challenge-stage', 'body'):
-            try:
-                if sb.is_element_present(sel):
-                    sb.click(sel)
-                    clicked = True
-                    break
-            except Exception:
-                pass
-        sb.switch_to_default_content()
-        if clicked:
-            sb.sleep(4)
-            if turnstile_token(sb):
-                return True
-    except Exception as e:
-        print(f"⚠️ iframe 点击失败: {e}")
-        try:
-            sb.switch_to_default_content()
-        except Exception:
-            pass
-
-    # 3. 底层 xdotool / Windows 鼠标点击
+    # 4. 底层 xdotool 点击
     if _click_turnstile(sb):
         if turnstile_token(sb):
             return True
-
-    # 4. CDP 坐标点击
-    coords = js(sb, TS_COORDS_JS)
-    if coords:
-        try:
-            if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
-                sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                sb.sleep(4)
-                return bool(turnstile_token(sb))
-        except Exception as e:
-            print(f"⚠️ 坐标点击失败: {e}")
 
     # 5. CDP click_captcha 兜底
     try:
@@ -321,8 +332,8 @@ def click_turnstile(sb) -> bool:
             print("🖱️ 兜底调用 cdp.click_captcha ...")
             sb.cdp.click_captcha()
             sb.sleep(4)
-            return bool(turnstile_token(sb))
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
+            if turnstile_token(sb):
+                return True
     except Exception as e:
         print(f"⚠️ click_captcha 出错: {e}")
 
@@ -485,7 +496,6 @@ def main():
                         except Exception as e:
                             print(f"⚠️ 兜底点击失败: {e}")
 
-                        # 再检查一次 token 或再试一轮
                         if not turnstile_token(sb):
                             if not handle_turnstile(sb):
                                 print("❌ 登录界面 Turnstile 最终未通过，终止登录")
