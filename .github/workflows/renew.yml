@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 10,22 * * *' # 每天两次：UTC 10:00 和 22:00（北京时间 18:00 / 次日 06:00）
+    - cron: '00 10,22 * * *' # 每天两次: UTC 10:00 / 22:00 (北京时间 18:00 / 次日 06:00)
   workflow_dispatch:
 
 jobs:
@@ -27,12 +27,39 @@ jobs:
           pip install seleniumbase requests
           seleniumbase install chromedriver
 
-      - name: ⚙ 设置代理 (sing-box)
+      - name: ⚙ 设置代理 (sing-box 固定版本)
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          set -e
+          SB_VERSION="1.14.10"
+          SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-linux-amd64.tar.gz"
+
+          echo "📦 下载 sing-box v${SB_VERSION} (固定版本)"
+          wget -q --tries=3 --timeout=60 -O /tmp/sing-box.tar.gz "$SB_URL"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp/
+          sudo mv /tmp/sing-box-${SB_VERSION}-linux-amd64/sing-box /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          echo "✅ $(sing-box version | head -1)"
+
+          echo "📥 下载 setup_proxy.sh"
+          wget -q --tries=3 --timeout=30 -O /tmp/setup_proxy.sh https://main.ssss.nyc.mn/setup_proxy.sh
+
+          # 拦截脚本内部的"获取最新版"逻辑, 强制使用固定版本 (常见写法)
+          sed -i -E \
+            -e 's|(https://github.com/SagerNet/sing-box/releases/download/)v[^/]+/|\1v'"${SB_VERSION}"'/|g' \
+            -e 's|(https://api.github.com/repos/SagerNet/sing-box/releases/latest)|\1|g' \
+            /tmp/setup_proxy.sh
+
+          echo "🚀 执行 setup_proxy.sh"
+          bash /tmp/setup_proxy.sh
+
+      - name: 🔍 验证代理可用
+        continue-on-error: true
+        run: |
+          sing-box version || true
+          curl -s --max-time 10 --socks5-hostname 127.0.0.1:1080 https://api.ip.sb/ip || true
 
       - name: 🚀 运行续期脚本
         env:
@@ -50,7 +77,7 @@ jobs:
           pkill -f chromedriver || true
           pkill -f chrome || true
           pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
+          rm -f sing-box sing-box-config.json sing-box.log /tmp/sing-box.tar.gz /tmp/setup_proxy.sh
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
