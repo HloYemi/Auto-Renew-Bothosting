@@ -154,7 +154,6 @@ case "$proto" in
     path_decoded=$(url_decode "$path_raw")
     outbound_path="${path_decoded%%\?*}"
     fp=$(echo "$decoded" | jq -r '.fp // "chrome"')
-    scy=$(echo "$decoded" | jq -r '.scy // "auto"')
     outbound_type="vmess"
     outbound_server="$add"
     outbound_port="$port"
@@ -238,7 +237,6 @@ case "$proto" in
       alins=$(echo "$query" | grep -o 'allowInsecure=[^&]*' | cut -d= -f2)
       [ "$alins" = "1" ] || [ "$alins" = "true" ] && outbound_insecure="true"
 
-      # 新增: alpn (支持逗号分隔多值)
       alpn_raw=$(echo "$query" | grep -o 'alpn=[^&]*' | cut -d= -f2)
       if [ -n "$alpn_raw" ]; then
         alpn_decoded=$(url_decode "$alpn_raw")
@@ -253,7 +251,6 @@ case "$proto" in
         [ -n "$alpn_arr" ] && outbound_alpn="[${alpn_arr}]"
       fi
 
-      # 新增: mport (端口跳跃) → sing-box server_ports
       mport_raw=$(echo "$query" | grep -o 'mport=[^&]*' | cut -d= -f2)
       if [ -n "$mport_raw" ]; then
         mport_decoded=$(url_decode "$mport_raw")
@@ -274,7 +271,6 @@ case "$proto" in
         echo "[INFO] 🎯 端口跳跃: server_ports=$outbound_server_ports"
       fi
 
-      # 新增: pcs (整张证书 SHA-256, sing-box 不支持) → 强制 insecure
       pcs_raw=$(echo "$query" | grep -o 'pcs=[^&]*' | cut -d= -f2)
       if [ -n "$pcs_raw" ]; then
         echo "[WARN] ⚠️ 检测到 pcs 证书指纹 (整张证书 SHA-256), sing-box 不支持该字段"
@@ -375,7 +371,6 @@ case "$proto" in
     outbound_type="socks"
     ;;
 
-  # ===== 新增: Shadowsocks (SIP022 / 兼容旧格式) =====
   ss)
     if [[ "$content" == *"@"* ]]; then
       b64_part="${content%%@*}"
@@ -385,11 +380,9 @@ case "$proto" in
       exit 1
     fi
 
-    # SIP022 链接里的 base64 可能含 %2B/%2F/%3D 等 URL 编码, 先解码
     b64_decoded_input=$(url_decode "$b64_part")
     decoded=$(echo "$b64_decoded_input" | base64 -d 2>/dev/null || true)
     if [ -z "$decoded" ] || [[ "$decoded" != *:* ]]; then
-      # 退化: 未编码的明文 method:password
       decoded="$b64_decoded_input"
     fi
 
@@ -417,10 +410,8 @@ if [ -z "$outbound_server" ] || [ -z "$outbound_port" ]; then
   exit 1
 fi
 
-# 构造 outbound 基础部分
 base_json="{\"type\":\"$outbound_type\",\"tag\":\"proxy\",\"server\":\"$outbound_server\""
 
-# Hysteria2 有 server_ports 时替换 server_port (sing-box 中二者互斥)
 if [ "$outbound_type" = "hysteria2" ] && [ -n "$outbound_server_ports" ]; then
   jq_outbound="${base_json},\"server_ports\":${outbound_server_ports}"
 else
@@ -460,7 +451,6 @@ case "$outbound_type" in
     jq_outbound="$jq_outbound,\"up_mbps\":$outbound_up_mbps,\"down_mbps\":$outbound_down_mbps"
     [ -n "$outbound_obfs_password" ] && jq_outbound="$jq_outbound,\"obfs\":{\"type\":\"salamander\",\"password\":\"$outbound_obfs_password\"}"
     [ -n "$outbound_auth" ] && jq_outbound="$jq_outbound,\"password\":\"$outbound_auth\""
-    # TLS: 若解析到 alpn 则附带
     if [ -n "$outbound_alpn" ]; then
       jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"alpn\":$outbound_alpn}"
     else
@@ -485,7 +475,6 @@ case "$outbound_type" in
     jq_outbound="$jq_outbound,\"tls\":{\"enabled\":true,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"utls\":{\"enabled\":true,\"fingerprint\":\"$outbound_fingerprint\"}}"
     ;;
 
-  # ===== 新增: Shadowsocks outbound =====
   shadowsocks)
     jq_outbound="$jq_outbound,\"method\":\"$outbound_method\",\"password\":\"$outbound_password\""
     ;;
