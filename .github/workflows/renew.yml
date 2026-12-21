@@ -39,7 +39,7 @@ jobs:
         continue-on-error: true
         run: |
           ./sing-box version || true
-          curl -s --max-time 10 --socks5-hostname 127.0.0.1:1080 https://api.ip.sb/ip || true
+          curl -s --max-time 15 --socks5-hostname 127.0.0.1:1080 https://api.ip.sb/ip || true
 
       - name: 🚀 运行续期脚本
         env:
@@ -47,8 +47,9 @@ jobs:
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TZ: Asia/Tokyo
         run: |
-          xvfb-run --auto-servernum python3 app.py
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 app.py
 
       - name: 🧽 清理进程和临时文件
         if: always()
